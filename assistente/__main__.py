@@ -31,14 +31,18 @@ def costruisci(cfg: config_lib.Config, avanzamento=None):
   client_schermo = openrouter.OpenRouter(
       cfg.openrouter_api_key, cfg.modello_schermo
   )
+  # Lo stesso interruttore ferma sia il cervello sia l'agente sullo schermo.
+  interruttore = cervello.Interruttore()
   agente = cervello.AgenteSchermo(
-      env, openrouter.OpenRouterMm(client_schermo), cfg.max_passi_schermo
+      env, openrouter.OpenRouterMm(client_schermo), cfg.max_passi_schermo,
+      interruttore=interruttore,
   )
   descrittore = cervello.Descrittore(env, client_schermo)
   strumenti = strumenti_lib.Strumenti(
       d, agente, descrittore,
       annuncia=avanzamento.annuncia if avanzamento else None)
-  return d, strumenti, cervello.Assistente(client, strumenti)
+  return d, strumenti, cervello.Assistente(client, strumenti,
+                                           interruttore=interruttore)
 
 
 def riporta_app(d: dispositivo_lib.Dispositivo):

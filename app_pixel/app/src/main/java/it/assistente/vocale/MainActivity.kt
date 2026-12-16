@@ -28,6 +28,8 @@ import java.util.concurrent.Executors
  *
  * Senza TalkBack: tieni premuto mentre parli, al rilascio parte il comando.
  * Con TalkBack: tocca due volte per iniziare, tocca due volte per finire.
+ * Mentre l'assistente lavora il pulsante diventa rosso: toccalo (con TalkBack
+ * doppio tocco) per fermarlo se va in loop o sbaglia.
  */
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
@@ -35,10 +37,15 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private val registratore = Registratore()
     private val client = ClientMac()
-    private val esecutore = Executors.newSingleThreadExecutor()
+    // Più thread: dopo uno Stop si può dare un nuovo comando senza aspettare
+    // che la vecchia richiesta al Mac finisca.
+    private val esecutore = Executors.newCachedThreadPool()
     // Chiede al Mac le frasi di avanzamento mentre aspettiamo la risposta.
     private val sonda = Executors.newSingleThreadExecutor()
     @Volatile private var inAttesa = false
+    // Cresce a ogni comando e a ogni Stop: le risposte di un comando fermato
+    // arrivano tardi e vanno ignorate.
+    @Volatile private var generazione = 0
     @Volatile private var ultimaVoce = 0L
     private val principale = Handler(Looper.getMainLooper())
     private var voce: TextToSpeech? = null
@@ -139,7 +146,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             Stato.ASCOLTO -> getString(
                 if (talkBack) R.string.pulsante_ascolto_talkback else R.string.pulsante_ascolto
             ) to Color.rgb(255, 82, 82)
-            Stato.LAVORO -> getString(R.string.pulsante_lavoro) to Color.rgb(120, 120, 120)
+            Stato.LAVORO -> getString(
+                if (talkBack) R.string.pulsante_lavoro_talkback else R.string.pulsante_lavoro
+            ) to Color.rgb(211, 47, 47)
         }
         pulsante.text = testo
         pulsante.contentDescription = testo
@@ -156,6 +165,14 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun tocco(v: View, evento: MotionEvent): Boolean {
         // Con TalkBack attivo i tocchi passano dal clic (doppio tocco).
         if (accessibilita.isTouchExplorationEnabled) return false
+        if (stato == Stato.LAVORO) {
+            // Mentre lavora, il pulsante è lo Stop.
+            if (evento.actionMasked == MotionEvent.ACTION_UP) {
+                v.performClick()
+                ferma(v)
+            }
+            return true
+        }
         when (evento.actionMasked) {
             MotionEvent.ACTION_DOWN -> iniziaAscolto(v)
             MotionEvent.ACTION_UP -> {
@@ -172,7 +189,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         when (stato) {
             Stato.PRONTO -> iniziaAscolto(pulsante)
             Stato.ASCOLTO -> fineAscolto(pulsante)
-            Stato.LAVORO -> Unit
+            Stato.LAVORO -> ferma(pulsante)
         }
     }
 
@@ -196,19 +213,22 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         toni?.startTone(ToneGenerator.TONE_PROP_ACK, 120)
         aggiorna(Stato.LAVORO)
+        val mia = ++generazione
         esecutore.execute {
             val wav = registratore.ferma()
             val frase = if (registratore.durataSecondi(wav) < 0.4) {
                 getString(R.string.audio_troppo_corto)
             } else {
-                avviaSonda()
+                avviaSonda(mia)
                 try {
                     client.inviaComando(wav) ?: getString(R.string.mac_non_raggiungibile)
                 } finally {
-                    inAttesa = false
+                    if (generazione == mia) inAttesa = false
                 }
             }
             principale.post {
+                // Comando fermato con lo Stop: "Fermato" è già stato detto.
+                if (generazione != mia) return@post
                 risposta.text = frase
                 aggiorna(Stato.PRONTO)
                 parla(frase, accoda = true)
@@ -217,23 +237,41 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     /**
+     * Pulsante Stop: dice subito "Fermato", torna pronto e chiede al Mac di
+     * non fare altre azioni per questo comando.
+     */
+    private fun ferma(v: View) {
+        if (stato != Stato.LAVORO) return
+        generazione++
+        inAttesa = false
+        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        toni?.startTone(ToneGenerator.TONE_PROP_NACK, 200)
+        voce?.stop()
+        val frase = getString(R.string.fermato)
+        risposta.text = frase
+        aggiorna(Stato.PRONTO)
+        parla(frase)
+        esecutore.execute { client.ferma() }
+    }
+
+    /**
      * Mentre il Mac lavora: dice "Ok" se la risposta tarda, legge gli avvisi
      * ("Apro la rubrica") e, se resta zitto a lungo, "Sto ancora lavorando".
      */
-    private fun avviaSonda() {
+    private fun avviaSonda(mia: Int) {
         inAttesa = true
         val inizio = System.currentTimeMillis()
         ultimaVoce = 0L
         sonda.execute {
             var letti = 0
             var detto = false
-            while (inAttesa) {
+            while (inAttesa && generazione == mia) {
                 try {
                     Thread.sleep(600)
                 } catch (e: InterruptedException) {
                     return@execute
                 }
-                if (!inAttesa) break
+                if (!inAttesa || generazione != mia) break
                 val frasi = client.avanzamento(letti)
                 letti += frasi.size
                 val adesso = System.currentTimeMillis()
@@ -243,10 +281,12 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                     detto && adesso - ultimaVoce > 15_000 -> getString(R.string.ancora_al_lavoro)
                     else -> null
                 }
-                if (daDire != null && inAttesa) {
+                if (daDire != null && inAttesa && generazione == mia) {
                     detto = true
                     ultimaVoce = adesso
-                    principale.post { if (stato == Stato.LAVORO) parla(daDire, accoda = true) }
+                    principale.post {
+                        if (stato == Stato.LAVORO && generazione == mia) parla(daDire, accoda = true)
+                    }
                 }
             }
         }

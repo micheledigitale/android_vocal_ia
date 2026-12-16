@@ -47,6 +47,49 @@ _MAX_GIRI = 8
 
 _tempi = logging.getLogger('assistente.tempi')
 
+FRASE_FERMATO = 'Fermato.'
+
+
+class Interruttore:
+  """Pulsante Stop: ferma il comando in corso prima della prossima azione.
+
+  L'app chiama `POST /ferma`; il cervello e l'agente sullo schermo
+  controllano `fermato` prima di ogni chiamata al modello e prima di ogni
+  azione sul telefono. Un'azione già partita (es. una richiesta al modello)
+  finisce, ma dopo non ne parte nessuna nuova.
+  """
+
+  def __init__(self):
+    self._evento = threading.Event()
+
+  def ferma(self) -> None:
+    logging.info('Stop richiesto dall\'utente.')
+    self._evento.set()
+
+  def riarma(self) -> None:
+    self._evento.clear()
+
+  @property
+  def fermato(self) -> bool:
+    return self._evento.is_set()
+
+
+class _EnvFermabile:
+  """Avvolge l'ambiente: dopo lo Stop le azioni sul telefono non partono."""
+
+  def __init__(self, env, interruttore: Interruttore):
+    self._env = env
+    self._interruttore = interruttore
+
+  def execute_action(self, action) -> None:
+    if self._interruttore.fermato:
+      logging.info('Azione %s saltata: fermato.', action)
+      return
+    self._env.execute_action(action)
+
+  def __getattr__(self, nome):
+    return getattr(self._env, nome)
+
 
 @dataclasses.dataclass
 class Risposta:
@@ -59,17 +102,22 @@ class Risposta:
 class AgenteSchermo:
   """Usa l'agente M3A di AndroidWorld sul telefono reale."""
 
-  def __init__(self, env, llm, max_passi: int = 15):
+  def __init__(self, env, llm, max_passi: int = 15,
+               interruttore: Optional[Interruttore] = None):
     self._env = env
     self._llm = llm
     self._max_passi = max_passi
+    self._interruttore = interruttore or Interruttore()
 
   def __call__(self, obiettivo: str) -> str:
-    agente = m3a.M3A(self._env, self._llm, wait_after_action_seconds=1.5)
+    agente = m3a.M3A(_EnvFermabile(self._env, self._interruttore), self._llm,
+                     wait_after_action_seconds=1.5)
     agente.transition_pause = 1.0
     agente.reset(go_home_on_reset=False)
     self._env.interaction_cache = ''
     for passo in range(self._max_passi):
+      if self._interruttore.fermato:
+        return f'FERMATO dall\'utente dopo {passo} passi.'
       esito = agente.step(obiettivo)
       if esito.done:
         uscita = str(esito.data.get('action_output') or '')
@@ -123,8 +171,10 @@ class Assistente:
       strumenti: strumenti_lib.Strumenti,
       orologio=time.time,
       cronometro=time.monotonic,
+      interruttore: Optional[Interruttore] = None,
   ):
     self._cronometro = cronometro
+    self.interruttore = interruttore or Interruttore()
     self._client = client
     self._strumenti = strumenti
     self._orologio = orologio
@@ -148,12 +198,18 @@ class Assistente:
     with self._lock:
       self._turni = []
 
+  def ferma(self) -> None:
+    """Ferma il comando in corso (senza aspettare il lock: è occupato)."""
+    self.interruttore.ferma()
+
   def rispondi(
       self, audio: Optional[bytes] = None, testo: Optional[str] = None
   ) -> Risposta:
     if not audio and not testo:
       return Risposta('Non ho sentito niente. Tieni premuto e parla.')
     with self._lock:
+      # Uno Stop arrivato prima di questo comando non lo deve bloccare.
+      self.interruttore.riarma()
       inizio = self._cronometro()
       tempi: dict[str, float] = {}
       risposta = self._rispondi(audio, testo, tempi)
@@ -195,7 +251,17 @@ class Assistente:
     nuovi: list[dict[str, Any]] = [ricordo]
     azioni: list[str] = []
 
+    def fermato() -> Optional[Risposta]:
+      if not self.interruttore.fermato:
+        return None
+      # Non riprendere il lavoro interrotto al comando successivo.
+      self._turni = []
+      logging.info('Comando fermato dall\'utente.')
+      return Risposta(FRASE_FERMATO, azioni + ['fermato'])
+
     for giro in range(_MAX_GIRI):
+      if stop := fermato():
+        return stop
       try:
         risposta = self._misura(
             tempi, f'modello {giro + 1}', self._client.chat,
@@ -221,6 +287,8 @@ class Assistente:
       nuovi.append(assistente_msg)
       risultati = []
       for chiamata in chiamate:
+        if stop := fermato():
+          return stop
         nome = chiamata['function']['name']
         try:
           argomenti = json.loads(chiamata['function'].get('arguments') or '{}')
@@ -241,6 +309,8 @@ class Assistente:
         messaggi.append(risposta_strumento)
         nuovi.append(risposta_strumento)
 
+      if stop := fermato():
+        return stop
       # Azioni dirette riuscite: la frase è già pronta, niente seconda
       # chiamata al modello (si risparmiano 1-3 secondi).
       if all(isinstance(r, strumenti_lib.Finale) for r in risultati):

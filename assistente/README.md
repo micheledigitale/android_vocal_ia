@@ -87,6 +87,12 @@ Con il server avviato: sul Pixel tieni premuto il pulsante giallo, parla,
 rilascia. Senti un bip all'inizio e uno alla fine. Se la risposta tarda
 l'app dice "Ok", poi legge i passi ("Apro la rubrica") e infine la risposta.
 
+**Stop**: mentre l'assistente lavora il pulsante diventa rosso. Toccalo (con
+TalkBack doppio tocco) se va in loop o sta sbagliando: l'app dice subito
+"Fermato" e il Mac non fa partire altre azioni. Un passo già iniziato (es. una
+risposta del modello in arrivo) finisce, ma il successivo non parte. Serve
+l'app 0.4.
+
 Nel terminale del Mac, dopo ogni comando, una riga `Tempi:` dice quanto è
 durata ogni fase (modello, strumenti, totale).
 Con **TalkBack** attivo: doppio tocco per iniziare, doppio tocco per finire.

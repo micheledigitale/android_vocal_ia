@@ -125,6 +125,56 @@ class AssistenteTest(absltest.TestCase):
     self.assertEqual(a._turni[-1][-1],
                      {'role': 'assistant', 'content': 'Wi-Fi spento.'})
 
+  def test_stop_durante_strumento_non_fa_partire_altre_azioni(self):
+    modello = ModelloFinto([
+        {'role': 'assistant', 'content': None, 'tool_calls': [
+            {'id': 'a', 'type': 'function',
+             'function': {'name': 'usa_schermo', 'arguments': '{}'}},
+            {'id': 'b', 'type': 'function',
+             'function': {'name': 'invia_sms', 'arguments': '{}'}}]},
+        {'role': 'assistant', 'content': 'Non dovrebbe arrivare qui.'},
+    ])
+    a = cervello.Assistente(modello, None)
+
+    class StrumentiCheFermano(StrumentiFinti):
+
+      def esegui(self, nome, argomenti):
+        a.ferma()  # L'utente preme Stop mentre il primo strumento lavora.
+        return super().esegui(nome, argomenti)
+
+    strumenti = StrumentiCheFermano({})
+    a._strumenti = strumenti
+
+    risposta = a.rispondi(testo='fai qualcosa')
+
+    self.assertEqual(risposta.testo, cervello.FRASE_FERMATO)
+    self.assertEqual([n for n, _ in strumenti.eseguiti], ['usa_schermo'])
+    self.assertLen(modello.ricevuti, 1)
+    self.assertEqual(a._turni, [])
+
+  def test_stop_prima_del_comando_non_lo_blocca(self):
+    modello = ModelloFinto([{'role': 'assistant', 'content': 'Ciao.'}])
+    a = cervello.Assistente(modello, StrumentiFinti({}))
+    a.ferma()
+    self.assertEqual(a.rispondi(testo='ciao').testo, 'Ciao.')
+
+  def test_agente_schermo_si_ferma_tra_un_passo_e_l_altro(self):
+    interruttore = cervello.Interruttore()
+    eseguite = []
+
+    class EnvFinto:
+      interaction_cache = ''
+
+      def execute_action(self, azione):
+        eseguite.append(azione)
+
+    env = cervello._EnvFermabile(EnvFinto(), interruttore)
+    env.execute_action('tocca')
+    interruttore.ferma()
+    env.execute_action('scrivi')
+    self.assertEqual(eseguite, ['tocca'])
+    self.assertEqual(env.interaction_cache, '')
+
   def test_niente_audio(self):
     a = cervello.Assistente(ModelloFinto([]), StrumentiFinti({}))
     self.assertIn('Non ho sentito', a.rispondi(audio=b'').testo)
@@ -150,6 +200,13 @@ class ServerTest(absltest.TestCase):
     r = client.post('/testo', json={'testo': 'ciao'})
     self.assertEqual(r.json()['risposta'], 'Ciao!')
     self.assertIn('totale', r.json()['tempi'])
+
+  def test_ferma(self):
+    a = cervello.Assistente(ModelloFinto([]), StrumentiFinti({}))
+    client = testclient.TestClient(server.crea_app(a, 'X'))
+    r = client.post('/ferma')
+    self.assertEqual(r.json(), {'ok': True, 'risposta': 'Fermato.'})
+    self.assertTrue(a.interruttore.fermato)
 
   def test_avanzamento(self):
     avanzamento = server.Avanzamento()

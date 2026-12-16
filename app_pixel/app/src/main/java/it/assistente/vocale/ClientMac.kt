@@ -49,6 +49,21 @@ class ClientMac(private val indirizzo: String = "http://127.0.0.1:8765") {
         }
     }
 
+    /** Pulsante Stop: il Mac non fa partire altre azioni per il comando in corso. */
+    fun ferma(): Boolean {
+        val connessione = URL("$indirizzo/ferma").openConnection() as HttpURLConnection
+        return try {
+            connessione.requestMethod = "POST"
+            connessione.connectTimeout = 2_000
+            connessione.readTimeout = 3_000
+            connessione.responseCode == 200
+        } catch (e: Exception) {
+            false
+        } finally {
+            connessione.disconnect()
+        }
+    }
+
     fun raggiungibile(): Boolean {
         val connessione = URL("$indirizzo/stato").openConnection() as HttpURLConnection
         return try {

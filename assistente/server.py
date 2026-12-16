@@ -87,6 +87,12 @@ def crea_app(
   def leggi_avanzamento(da: int = 0):
     return {'frasi': avanzamento.da(da)}
 
+  @app.post('/ferma')
+  def ferma():
+    """Pulsante Stop dell'app: nessuna nuova azione per il comando in corso."""
+    assistente.ferma()
+    return {'ok': True, 'risposta': cervello.FRASE_FERMATO}
+
   @app.post('/dimentica')
   def dimentica():
     assistente.dimentica()
