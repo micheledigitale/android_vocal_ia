@@ -1,3 +1,6 @@
+> **Novità:** l'app per il Pixel ora funziona da sola, senza Mac né questo server.
+> Istruzioni: [`app_pixel/README.md`](../app_pixel/README.md). Questa guida resta per la vecchia modalità Mac + adb.
+
 # Assistente vocale per Pixel
 
 Un assistente in italiano per persone non vedenti o con disabilità gravi:
