@@ -8,10 +8,12 @@
     <string name="pulsante_lavoro">Un momento…\n\nTocca per fermare</string>
     <string name="pulsante_lavoro_talkback">Sto lavorando. Tocca due volte per fermare</string>
     <string name="fermato">Fermato.</string>
+    <string name="impostazioni">Impostazioni</string>
     <string name="permesso_microfono">Serve il permesso del microfono per ascoltarti.</string>
-    <string name="mac_non_raggiungibile">Non riesco a collegarmi al Mac. Controlla il cavo e che l\'assistente sia avviato.</string>
+    <string name="manca_chiave">Manca la chiave di OpenRouter: aprila da Impostazioni, qui sotto.</string>
+    <string name="servizio_spento">Per usare lo schermo, Wi-Fi e Bluetooth attiva l\'Assistente in Impostazioni, Accessibilità.</string>
     <string name="audio_troppo_corto">Non ho sentito niente. Tieni premuto mentre parli.</string>
-    <string name="servizio_descrizione">Permette all\'assistente sul Mac di leggere lo schermo e scrivere nei campi di testo, solo quando glielo chiedi a voce.</string>
+    <string name="servizio_descrizione">Permette all\'assistente di leggere lo schermo, toccare e scrivere nelle app, solo quando glielo chiedi a voce.</string>
     <string name="ok">Ok.</string>
     <string name="ancora_al_lavoro">Sto ancora lavorando.</string>
 </resources>

@@ -3,6 +3,7 @@ package it.assistente.vocale
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioManager
@@ -21,10 +22,13 @@ import android.view.accessibility.AccessibilityManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
- * Una sola schermata: un pulsante enorme.
+ * Una sola schermata: un pulsante enorme. Tutto avviene sul telefono:
+ * l'audio va direttamente a OpenRouter, gli strumenti usano le API di Android.
  *
  * Senza TalkBack: tieni premuto mentre parli, al rilascio parte il comando.
  * Con TalkBack: tocca due volte per iniziare, tocca due volte per finire.
@@ -36,13 +40,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private enum class Stato { PRONTO, ASCOLTO, LAVORO }
 
     private val registratore = Registratore()
-    private val client = ClientMac()
-    // Più thread: dopo uno Stop si può dare un nuovo comando senza aspettare
-    // che la vecchia richiesta al Mac finisca.
+    private lateinit var impostazioni: Impostazioni
+    private lateinit var cervello: Cervello
+    // Più thread: dopo uno Stop si può dare un nuovo comando subito.
     private val esecutore = Executors.newCachedThreadPool()
-    // Chiede al Mac le frasi di avanzamento mentre aspettiamo la risposta.
-    private val sonda = Executors.newSingleThreadExecutor()
-    @Volatile private var inAttesa = false
     // Cresce a ogni comando e a ogni Stop: le risposte di un comando fermato
     // arrivano tardi e vanno ignorate.
     @Volatile private var generazione = 0
@@ -61,6 +62,12 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         accessibilita = getSystemService(AccessibilityManager::class.java)
+        impostazioni = Impostazioni(this)
+        cervello = Cervello(
+            applicationContext, impostazioni,
+            annuncia = { frase -> annuncia(frase) },
+            togliAssistente = { togliAssistente() },
+        )
         voce = TextToSpeech(this, this)
         toni = try {
             ToneGenerator(AudioManager.STREAM_MUSIC, 80)
@@ -69,7 +76,16 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
         setContentView(costruisciInterfaccia())
         aggiorna(Stato.PRONTO)
-        chiediMicrofono()
+        chiediPermessi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (impostazioni.chiave.isBlank()) {
+            risposta.text = getString(R.string.manca_chiave)
+        } else if (ServizioAccessibilita.istanza == null && risposta.text.isNullOrBlank()) {
+            risposta.text = getString(R.string.servizio_spento)
+        }
     }
 
     override fun onDestroy() {
@@ -77,12 +93,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         voce?.shutdown()
         toni?.release()
         esecutore.shutdownNow()
-        sonda.shutdownNow()
     }
 
     /**
-     * Indietro non chiude l'app ma la manda dietro: così il Mac può guardare
-     * lo schermo sotto mentre noi aspettiamo la risposta da leggere.
+     * Indietro non chiude l'app ma la manda dietro: così l'assistente può
+     * guardare lo schermo sotto mentre finisce il lavoro.
      */
     @Deprecated("Gestione classica del tasto Indietro")
     override fun onBackPressed() {
@@ -117,6 +132,18 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             setPadding(margine, margine, margine, margine)
             gravity = Gravity.CENTER_HORIZONTAL
         }
+        val impostazioniPulsante = TextView(this).apply {
+            text = getString(R.string.impostazioni)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextColor(Color.rgb(180, 180, 180))
+            setPadding(margine, margine / 2, margine, margine / 2)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, ImpostazioniActivity::class.java))
+            }
+        }
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
@@ -128,6 +155,13 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             )
             addView(
                 risposta,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            addView(
+                impostazioniPulsante,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -197,7 +231,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         if (stato != Stato.PRONTO) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             parla(getString(R.string.permesso_microfono))
-            chiediMicrofono()
+            chiediPermessi()
             return
         }
         voce?.stop()
@@ -219,12 +253,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             val frase = if (registratore.durataSecondi(wav) < 0.4) {
                 getString(R.string.audio_troppo_corto)
             } else {
-                avviaSonda(mia)
-                try {
-                    client.inviaComando(wav) ?: getString(R.string.mac_non_raggiungibile)
-                } finally {
-                    if (generazione == mia) inAttesa = false
-                }
+                avviaPromemoria(mia)
+                cervello.rispondi(wav = wav)
             }
             principale.post {
                 // Comando fermato con lo Stop: "Fermato" è già stato detto.
@@ -236,60 +266,67 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
     }
 
-    /**
-     * Pulsante Stop: dice subito "Fermato", torna pronto e chiede al Mac di
-     * non fare altre azioni per questo comando.
-     */
+    /** Pulsante Stop: dice subito "Fermato" e torna pronto. */
     private fun ferma(v: View) {
         if (stato != Stato.LAVORO) return
         generazione++
-        inAttesa = false
         v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         toni?.startTone(ToneGenerator.TONE_PROP_NACK, 200)
         voce?.stop()
+        cervello.ferma()
         val frase = getString(R.string.fermato)
         risposta.text = frase
         aggiorna(Stato.PRONTO)
         parla(frase)
-        esecutore.execute { client.ferma() }
+    }
+
+    /** Avvisi dal cervello mentre lavora ("Apro la rubrica"). */
+    private fun annuncia(frase: String) {
+        val mia = generazione
+        ultimaVoce = System.currentTimeMillis()
+        principale.post {
+            if (stato == Stato.LAVORO && generazione == mia) parla(frase, accoda = true)
+        }
     }
 
     /**
-     * Mentre il Mac lavora: dice "Ok" se la risposta tarda, legge gli avvisi
-     * ("Apro la rubrica") e, se resta zitto a lungo, "Sto ancora lavorando".
+     * Dice "Ok" se la risposta tarda e, se resta zitto a lungo, "Sto ancora
+     * lavorando".
      */
-    private fun avviaSonda(mia: Int) {
-        inAttesa = true
-        val inizio = System.currentTimeMillis()
+    private fun avviaPromemoria(mia: Int) {
         ultimaVoce = 0L
-        sonda.execute {
-            var letti = 0
-            var detto = false
-            while (inAttesa && generazione == mia) {
-                try {
-                    Thread.sleep(600)
-                } catch (e: InterruptedException) {
-                    return@execute
-                }
-                if (!inAttesa || generazione != mia) break
-                val frasi = client.avanzamento(letti)
-                letti += frasi.size
+        val inizio = System.currentTimeMillis()
+        principale.postDelayed(object : Runnable {
+            override fun run() {
+                if (stato != Stato.LAVORO || generazione != mia) return
                 val adesso = System.currentTimeMillis()
-                val daDire = when {
-                    frasi.isNotEmpty() -> frasi.joinToString(" ")
-                    !detto && adesso - inizio > 1_200 -> getString(R.string.ok)
-                    detto && adesso - ultimaVoce > 15_000 -> getString(R.string.ancora_al_lavoro)
-                    else -> null
-                }
-                if (daDire != null && inAttesa && generazione == mia) {
-                    detto = true
-                    ultimaVoce = adesso
-                    principale.post {
-                        if (stato == Stato.LAVORO && generazione == mia) parla(daDire, accoda = true)
+                when {
+                    ultimaVoce == 0L && adesso - inizio >= 1_200 -> {
+                        ultimaVoce = adesso
+                        parla(getString(R.string.ok), accoda = true)
+                    }
+                    ultimaVoce != 0L && adesso - ultimaVoce > 15_000 -> {
+                        ultimaVoce = adesso
+                        parla(getString(R.string.ancora_al_lavoro), accoda = true)
                     }
                 }
+                principale.postDelayed(this, 600)
             }
+        }, 1_200)
+    }
+
+    /**
+     * Prima di guardare lo schermo: manda dietro l'app col pulsante, così si
+     * vede la Home o l'app che era aperta sotto.
+     */
+    private fun togliAssistente() {
+        val fatto = CountDownLatch(1)
+        principale.post {
+            moveTaskToBack(true)
+            fatto.countDown()
         }
+        fatto.await(2, TimeUnit.SECONDS)
+        Thread.sleep(700)
     }
 
     // --- Voce e permessi --------------------------------------------------
@@ -303,9 +340,23 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun chiediMicrofono() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-        }
+    private fun chiediPermessi() {
+        val mancanti = PERMESSI.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (mancanti.isNotEmpty()) requestPermissions(mancanti.toTypedArray(), 1)
+    }
+
+    companion object {
+        val PERMESSI = listOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_SMS,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.READ_CALENDAR,
+            Manifest.permission.WRITE_CALENDAR,
+        )
     }
 }
