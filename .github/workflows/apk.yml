@@ -1,0 +1,73 @@
+name: App Pixel (APK)
+
+# Compila l'app "Assistente" e la pubblica:
+# - come artefatto del run (sempre);
+# - come release "app-ultima" (push): link fisso per scaricare l'ultima versione.
+on:
+  push:
+    paths:
+      - "app_pixel/**"
+      - ".github/workflows/apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      # Facoltativo: chiave di firma privata dai secrets (vedi app_pixel/firma/LEGGIMI.md).
+      - name: Chiave di firma dai secrets
+        env:
+          KEYSTORE: ${{ secrets.FIRMA_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.FIRMA_PASSWORD }}
+        if: env.KEYSTORE != ''
+        run: |
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/firma.jks"
+          echo "FIRMA_FILE=$RUNNER_TEMP/firma.jks" >> "$GITHUB_ENV"
+          echo "FIRMA_PASSWORD=$PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Compila APK
+        working-directory: app_pixel
+        run: gradle assembleRelease --no-daemon
+
+      - name: Prepara assistente.apk
+        run: |
+          cp app_pixel/app/build/outputs/apk/release/app-release.apk assistente.apk
+          ls -l assistente.apk
+          echo "### APK: $(du -h assistente.apk | cut -f1), versione 1.0.${{ github.run_number }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assistente-apk
+          path: assistente.apk
+          if-no-files-found: error
+
+      - name: Pubblica la release "app-ultima"
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete app-ultima --cleanup-tag --yes || true
+          gh release create app-ultima assistente.apk \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "Assistente 1.0.${{ github.run_number }}" \
+            --notes "Ultima versione dell'app (branch ${GITHUB_REF_NAME}, commit ${GITHUB_SHA::7}). Per installare o aggiornare: app_pixel/installa.sh"
